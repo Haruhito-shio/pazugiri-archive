@@ -4,7 +4,7 @@
 
 打开网页就能用，不用安装，不用注册。资料只存在你自己的浏览器里。
 
-**网页地址：** https://haruhito-shio.github.io/touken-archive/
+**网页地址：** https://haruhito-shio.github.io/pazugiri/
 
 ---
 
