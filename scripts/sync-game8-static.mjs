@@ -11,6 +11,7 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 const OUT = path.join(ROOT, 'game8-live.json');
 const CHAR_LIST = 'https://game8.jp/touken-puzzle/817374';
 const EMA_LIST = 'https://game8.jp/touken-puzzle/817550';
+const HOME = 'https://game8.jp/touken-puzzle';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const skipImages = process.argv.includes('--no-images');
@@ -38,6 +39,49 @@ function parseList(html) {
   }
   const seen = new Set();
   return rows.filter((r) => (seen.has(r.pageUrl) ? false : (seen.add(r.pageUrl), true)));
+}
+
+
+function parseMechanicLinks(html) {
+  const start = html.indexOf('お役立ち記事一覧');
+  if (start < 0) return [];
+  const end = html.indexOf('</table>', start);
+  const slice = html.slice(start, end < 0 ? undefined : end);
+  const out = [];
+  const seen = new Set();
+  const re = /<a[^>]*class="[^"]*a-link[^"]*"[^>]*href="(?:https:\/\/game8\.jp)?\/touken-puzzle\/(\d+)"[^>]*>([\s\S]*?)<\/a>/g;
+  for (const m of slice.matchAll(re)) {
+    const title = m[2].replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+    const pageUrl = `https://game8.jp/touken-puzzle/${m[1]}`;
+    if (!title || seen.has(pageUrl)) continue;
+    seen.add(pageUrl);
+    out.push({ title, pageUrl });
+  }
+  return out;
+}
+
+function mechanicCategoryForTitle(title) {
+  if (/ボム|爆弾|炸弹/i.test(title)) return 'bomb';
+  if (/乱舞/i.test(title)) return 'ranbu';
+  return 'other';
+}
+
+function parseMechanicDescription(html) {
+  const text = htmlToText(html);
+  const m = html.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
+  const h2 = m ? m[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() : '';
+  let start = -1;
+  if (h2) {
+    const first = text.indexOf(`${h2}\n`);
+    const second = first >= 0 ? text.indexOf(`${h2}\n`, first + h2.length + 1) : -1;
+    start = second >= 0 ? second : first;
+  }
+  if (start < 0) start = 0;
+  let body = text.slice(start, start + 1000).trim();
+  if (h2 && body.startsWith(h2)) body = body.slice(h2.length).trim();
+  const cut = Math.max(body.lastIndexOf('\n', 780), body.lastIndexOf('。', 780));
+  if (cut > 240) body = body.slice(0, cut + 1);
+  return body.replace(/\n+/g, '\n').trim();
 }
 
 function slugify(text) {
@@ -142,6 +186,28 @@ async function main() {
     await sleep(120);
   }
 
+  const oldMechanics = Array.isArray(old?.mechanics) ? old.mechanics : [];
+  const mechanicLinks = parseMechanicLinks(await fetchText(HOME));
+  const mechanics = [];
+  for (const link of mechanicLinks) {
+    const known = oldMechanics.find((m) => m.pageUrl === link.pageUrl);
+    if (known) { mechanics.push(known); continue; }
+    try {
+      const html = await fetchText(link.pageUrl);
+      mechanics.push({
+        title: link.title,
+        category: mechanicCategoryForTitle(link.title),
+        description: parseMechanicDescription(html),
+        pageUrl: link.pageUrl,
+      });
+      console.log(`新增机制：${link.title}`);
+    } catch (err) {
+      mechanics.push({ title: link.title, category: mechanicCategoryForTitle(link.title), description: '', pageUrl: link.pageUrl });
+      failures.push(`${link.title}: ${err.message}`);
+    }
+    await sleep(650);
+  }
+
   const details = { characters: { ...(oldDetails.characters ?? {}) }, emas: { ...(oldDetails.emas ?? {}) } };
   const failures = [];
   for (const row of characters) {
@@ -164,11 +230,11 @@ async function main() {
   }
 
   const unchanged = old
-    && JSON.stringify({ characters: old.characters ?? [], emas: old.emas ?? [], details: old.details ?? {} })
-      === JSON.stringify({ characters, emas, details });
-  const out = { version: 1, source: 'game8.jp/touken-puzzle', syncedAt: unchanged && old.syncedAt ? old.syncedAt : new Date().toISOString(), characters, emas, details };
+    && JSON.stringify({ characters: old.characters ?? [], emas: old.emas ?? [], mechanics: oldMechanics, details: old.details ?? {} })
+      === JSON.stringify({ characters, emas, mechanics, details });
+  const out = { version: 1, source: 'game8.jp/touken-puzzle', syncedAt: unchanged && old.syncedAt ? old.syncedAt : new Date().toISOString(), characters, emas, mechanics, details };
   await writeFile(OUT, JSON.stringify(out));
-  console.log(`写入 game8-live.json：${characters.length} 角色 / ${emas.length} 绘马 / ${Object.keys(details.characters).length + Object.keys(details.emas).length} 详情`);
+  console.log(`写入 game8-live.json：${characters.length} 角色 / ${emas.length} 绘马 / ${mechanics.length} 机制 / ${Object.keys(details.characters).length + Object.keys(details.emas).length} 详情`);
   if (failures.length) { console.warn(`失败 ${failures.length} 条`); process.exitCode = 1; }
 }
 main().catch((err) => { console.error(err); process.exit(1); });
