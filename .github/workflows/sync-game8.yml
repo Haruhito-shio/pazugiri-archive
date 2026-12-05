@@ -1,0 +1,38 @@
+name: Sync Game8 data
+
+on:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-game8
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Fetch Game8 catalog and details
+        run: node scripts/sync-game8-static.mjs
+
+      - name: Commit changed data only
+        run: |
+          git config user.name "game8-sync-bot"
+          git config user.email "game8-sync-bot@users.noreply.github.com"
+          git add game8-live.json game8
+          if git diff --cached --quiet; then
+            echo "Game8 数据无变化"
+            exit 0
+          fi
+          git commit -m "chore: sync Game8 data"
+          git push
