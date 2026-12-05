@@ -163,7 +163,10 @@ async function main() {
     await sleep(650);
   }
 
-  const out = { version: 1, source: 'game8.jp/touken-puzzle', syncedAt: new Date().toISOString(), characters, emas, details };
+  const unchanged = old
+    && JSON.stringify({ characters: old.characters ?? [], emas: old.emas ?? [], details: old.details ?? {} })
+      === JSON.stringify({ characters, emas, details });
+  const out = { version: 1, source: 'game8.jp/touken-puzzle', syncedAt: unchanged && old.syncedAt ? old.syncedAt : new Date().toISOString(), characters, emas, details };
   await writeFile(OUT, JSON.stringify(out));
   console.log(`写入 game8-live.json：${characters.length} 角色 / ${emas.length} 绘马 / ${Object.keys(details.characters).length + Object.keys(details.emas).length} 详情`);
   if (failures.length) { console.warn(`失败 ${failures.length} 条`); process.exitCode = 1; }
