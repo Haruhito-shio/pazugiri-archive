@@ -2,7 +2,8 @@ name: Sync Game8 data
 
 on:
   schedule:
-    - cron: '0 18 * * *'
+    # 每天两次（UTC 06:00 / 18:00 ≈ 北京时间 14:00 / 次日 02:00）
+    - cron: '0 6,18 * * *'
   workflow_dispatch:
 
 permissions:
@@ -24,6 +25,25 @@ jobs:
 
       - name: Fetch Game8 catalog and details
         run: node scripts/sync-game8-static.mjs
+
+      - name: Report what the runner actually saw
+        run: |
+          node -e "
+          const fs = require('fs');
+          const d = JSON.parse(fs.readFileSync('game8-live.json', 'utf8'));
+          const names = d.characters.slice(-3).map(c => c.name).join('、');
+          const lines = [
+            '### Game8 同步结果',
+            '',
+            '- 抓取时间：' + d.syncedAt,
+            '- 目录：' + d.characters.length + ' 角色 / ' + d.emas.length + ' 绘马',
+            '- 详情：' + Object.keys(d.details?.characters || {}).length + ' 角色 / ' + Object.keys(d.details?.emas || {}).length + ' 绘马',
+            '- 目录末尾三条：' + names,
+            '',
+            '如果这里的角色数长期不变，说明 runner 侧拿到的页面是旧的，需要看这一步上面「公告栏补充 / 目录」的日志。',
+          ];
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+          "
 
       - name: Commit changed data only
         run: |

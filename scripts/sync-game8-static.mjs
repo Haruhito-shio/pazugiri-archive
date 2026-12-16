@@ -19,7 +19,15 @@ const skipImages = process.argv.includes('--no-images');
 async function fetchText(url) {
   for (let i = 0; i < 3; i += 1) {
     try {
-      const res = await fetch(url, { headers: { 'user-agent': UA, referer: 'https://game8.jp/' } });
+      const res = await fetch(url, {
+        headers: {
+          'user-agent': UA,
+          referer: 'https://game8.jp/',
+          'cache-control': 'no-cache',
+          pragma: 'no-cache',
+          accept: 'text/html,application/xhtml+xml',
+        },
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.text();
     } catch (err) {
@@ -37,8 +45,38 @@ function parseList(html) {
     const remote = m[2].match(/data-src="(https:\/\/img\.game8\.jp[^"]+)"/) || m[2].match(/src="(https:\/\/img\.game8\.jp[^"]+)"/);
     if (alt && remote) rows.push({ pageUrl: m[1], rawName: alt[1].trim(), remote: remote[1] });
   }
+  // 按「显示名」去重，不能按页面地址：活动异名版会复用本体的旧页面地址
+  // （例如「五虎退（ほうき係）」和「五虎退」都指向同一个 id），按地址去重会把新角色吃掉。
   const seen = new Set();
-  return rows.filter((r) => (seen.has(r.pageUrl) ? false : (seen.add(r.pageUrl), true)));
+  return rows.filter((r) => {
+    const key = r.rawName.replace(/\s+/g, '');
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * 公告栏里会先出现「新限定キャラ / 新イベントキャラ / 新絵巻」。
+ * 列表单元格如果还复用旧页面地址、或者标记结构变了，解析就会漏；这里按名字补齐。
+ */
+function parseAnnouncements(html) {
+  const out = [];
+  const seen = new Set();
+  // 只认公告区自己的链接（开标签带 announce_link 标记），别把整页导航和列表都当成公告
+  const re = /<a\s([^>]*)>([^<]{2,40})<\/a>/g;
+  for (const m of html.matchAll(re)) {
+    const attrs = m[1];
+    if (!attrs.includes('announce_link')) continue;
+    const href = attrs.match(/href="(?:https:\/\/game8\.jp)?\/touken-puzzle\/(\d+)"/);
+    if (!href) continue;
+    const name = m[2].replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+    if (!name || seen.has(name)) continue;
+    if (/[?？]|Q&A|質問|攻略|一覧|評価|ランキング|計算|用語|掲示板|ホーム|トップ/.test(name)) continue;
+    seen.add(name);
+    out.push({ pageUrl: `https://game8.jp/touken-puzzle/${href[1]}`, rawName: name, remote: '' });
+  }
+  return out;
 }
 
 
@@ -145,24 +183,83 @@ function parseCharacter(text) {
 function parseEma(text) {
   const level = num(pick(text, /等級\n(\d+)/));
   const cat = pick(text, /カテゴリ\n([^\n]+)/);
-  const stats = text.match(/の性能・ステータス\n体力\n攻撃\n(\d+)\n(\d+)\n効果\n([^\n]+)\n([^\n]+)\n([^\n]+)/);
-  const effect = text.match(/の性能・ステータス\n体力\n攻撃\n\d+\n\d+\n効果\n([^\n]+)\n([^\n]+)\n([^\n]+)/);
+  const stats = text.match(/の性能・ステータス\n体力\n攻撃\n(\d+)\n(\d+)\n効果\n([^\n]+)\n([^\n]+)/);
+  const effect = text.match(/の性能・ステータス\n体力\n攻撃\n\d+\n\d+\n効果\n([^\n]+)\n([^\n]+)/);
+  // 効果下面是「效果名 / 说明」，再往下是「関連記事」这类导航，不能当说明用
+  const describe = (value) => (value && !/^(関連記事|一覧|コメント|▶)/.test(value.trim()) ? value.trim() : null);
   return {
-    level, category: cat, effectCategory: category(effect?.[2] ?? cat),
+    level, category: cat, effectCategory: category(describe(effect?.[2]) ?? cat),
     hp: stats ? num(stats[1]) : null, attack: stats ? num(stats[2]) : null,
-    effectName: effect?.[1] ?? null, effectDescription: effect?.[3] ?? null,
+    effectName: effect?.[1] ?? null, effectDescription: describe(effect?.[2]),
   };
 }
 
 async function main() {
   const old = existsSync(OUT) ? JSON.parse(await readFile(OUT, 'utf8')) : null;
   const oldDetails = old?.details ?? { characters: {}, emas: {} };
-  const chars = parseList(await fetchText(CHAR_LIST));
-  const emaRows = parseList(await fetchText(EMA_LIST));
-  console.log(`目录：${chars.length} 角色 / ${emaRows.length} 绘马`);
+  const charHtml = await fetchText(CHAR_LIST);
+  const emaHtml = await fetchText(EMA_LIST);
+  const chars = parseList(charHtml);
+  const emaRows = parseList(emaHtml);
+  // 公告里出现的短名字（新限定キャラ / 新イベントキャラ / 新絵巻），用来补列表和改指向。
+  const seenAnn = new Set();
+  const announced = [...parseAnnouncements(charHtml), ...parseAnnouncements(emaHtml)].filter((r) => {
+    const k = r.rawName.replace(/\s+/g, '');
+    if (seenAnn.has(k)) return false;
+    seenAnn.add(k);
+    return true;
+  });
+  if (announced.length) console.log(`公告栏补充：${announced.map((r) => r.rawName).join('、')}`);
+  console.log(`目录：${chars.length} 角色 / ${emaRows.length} 绘马 / 公告 ${announced.length} 条`);
+  if (old && chars.length < (old.characters?.length ?? 0) && chars.length === 0) {
+    throw new Error('角色目录解析为 0 条，Game8 页面结构可能变了；已中止，避免覆盖旧数据。');
+  }
 
-  await mkdir(path.join(ROOT, 'game8', 'characters'), { recursive: true });
-  await mkdir(path.join(ROOT, 'game8', 'emas'), { recursive: true });
+  const key = (name) => name.replace(/[（(].*?[）)]/g, '').replace(/\s+/g, '');
+  const announcedByName = new Map(announced.map((r) => [r.rawName.replace(/\s+/g, ''), r.pageUrl]));
+
+  // 一、活动异名版会复用本体页面地址：公告给了独立页面就改指向，否则详情会拿成本体的。
+  const urlCount = new Map();
+  for (const r of [...chars, ...emaRows]) urlCount.set(r.pageUrl, (urlCount.get(r.pageUrl) || 0) + 1);
+  for (const r of [...chars, ...emaRows]) {
+    const k = r.rawName.replace(/\s+/g, '');
+    if ((urlCount.get(r.pageUrl) || 0) > 1 && announcedByName.has(k) && announcedByName.get(k) !== r.pageUrl) {
+      console.log(`改指向独立页面：${r.rawName} → ${announcedByName.get(k)}`);
+      r.pageUrl = announcedByName.get(k);
+    }
+  }
+
+  // 二、列表里完全没有的公告条目：抓详情确认它真是角色/绘马，事件页这类要丢掉。
+  const listed = new Set([...chars, ...emaRows].map((r) => r.rawName.replace(/\s+/g, '')));
+  for (const item of announced) {
+    const k = item.rawName.replace(/\s+/g, '');
+    if (listed.has(k)) continue;
+    const related = [...chars, ...emaRows].some((r) => key(r.rawName) === key(item.rawName));
+    if (related) continue;
+    try {
+      const text = htmlToText(await fetchText(item.pageUrl));
+      const charBody = parseCharacter(text);
+      if (charBody.swordType || charBody.ultimate?.name || charBody.hp != null) {
+        chars.push({ pageUrl: item.pageUrl, rawName: item.rawName, remote: '' });
+        listed.add(k);
+        console.log(`公告补充角色：${item.rawName}`);
+      } else {
+        const emaBody = parseEma(text);
+        if (emaBody.level != null || emaBody.effectName) {
+          emaRows.push({ pageUrl: item.pageUrl, rawName: item.rawName, remote: '' });
+          listed.add(k);
+          console.log(`公告补充绘马：${item.rawName}`);
+        } else {
+          console.log(`公告条目不是角色/绘马，跳过：${item.rawName}`);
+        }
+      }
+    } catch (err) { console.warn(`公告条目失败：${item.rawName} ${err.message}`); }
+    await sleep(650);
+  }
+
+  const IMG = existsSync(path.join(ROOT, 'public')) ? path.join(ROOT, 'public', 'game8') : path.join(ROOT, 'game8');
+  await mkdir(path.join(IMG, 'characters'), { recursive: true });
+  await mkdir(path.join(IMG, 'emas'), { recursive: true });
 
   const characters = [];
   for (const row of chars) {
@@ -170,7 +267,7 @@ async function main() {
     const name = row.rawName.replace(/（レア）/g, '').trim();
     const slug = `${slugify(name)}${rare ? '-color' : ''}`;
     const rel = `./game8/characters/${slug}.webp`;
-    const file = path.join(ROOT, 'game8', 'characters', `${slug}.webp`);
+    const file = path.join(IMG, 'characters', `${slug}.webp`);
     const ok = !skipImages && await download(row.remote, file);
     characters.push({ name, form: rare ? 'color' : 'normal', image: ok ? rel : row.remote, pageUrl: row.pageUrl, remote: row.remote });
     await sleep(120);
@@ -180,10 +277,18 @@ async function main() {
     const name = row.rawName.trim();
     const slug = slugify(name);
     const rel = `./game8/emas/${slug}.webp`;
-    const file = path.join(ROOT, 'game8', 'emas', `${slug}.webp`);
+    const file = path.join(IMG, 'emas', `${slug}.webp`);
     const ok = !skipImages && await download(row.remote, file);
     emas.push({ name, image: ok ? rel : row.remote, pageUrl: row.pageUrl, remote: row.remote });
     await sleep(120);
+  }
+
+  // 源码工程里顺手更新构建期图片索引，避免打包进去的索引还是旧的
+  if (existsSync(path.join(ROOT, 'src', 'data'))) {
+    await writeFile(path.join(ROOT, 'src', 'data', 'game8-index.json'), `${JSON.stringify({
+      version: 2, source: 'game8.jp/touken-puzzle', syncedAt: new Date().toISOString(), characters, emas,
+    }, null, 2)}\n`);
+    console.log(`索引写入 src/data/game8-index.json：${characters.length} 角色 / ${emas.length} 绘马`);
   }
 
   const oldMechanics = Array.isArray(old?.mechanics) ? old.mechanics : [];
@@ -220,7 +325,10 @@ async function main() {
     await sleep(650);
   }
   for (const row of emas) {
-    if (details.emas[row.pageUrl]) continue;
+    const cached = details.emas[row.pageUrl];
+    // 早前版本把「関連記事」当成效果说明存下来了，这类缓存要重新抓
+    if (cached && !/^(関連記事|一覧|コメント|▶)/.test(String(cached.effectDescription ?? ''))) continue;
+    if (cached) delete details.emas[row.pageUrl];
     try {
       const text = htmlToText(await fetchText(row.pageUrl));
       details.emas[row.pageUrl] = { kind: 'ema', name: row.name, pageUrl: row.pageUrl, ...parseEma(text) };
